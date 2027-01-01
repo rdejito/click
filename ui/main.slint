@@ -1,5 +1,53 @@
 import { Button, LineEdit, ComboBox, CheckBox, HorizontalBox, VerticalBox, ScrollView } from "std-widgets.slint";
 
+// Fixed-size pill used for "back to camera" on every sub-page, so the
+// header (and its back button) looks identical on Gallery and Settings.
+component BackButton inherits Rectangle {
+    callback clicked();
+    width: 132px;
+    height: 34px;
+    border-radius: 17px;
+    background: touch.pressed ? #2c2c2c : #1a1a1a;
+    border-width: 1px;
+    border-color: #333333;
+    Text {
+        text: "←  Camera";
+        color: white;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: 100%;
+        height: 100%;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Consistent sub-page header: back button (left), title, optional actions
+// supplied as children after a spacer are not possible in Slint, so actions
+// are laid out by the caller via `PageHeader` + trailing content.
+component PageHeader inherits HorizontalBox {
+    in property <string> title;
+    callback back();
+    spacing: 14px;
+    BackButton { clicked => { root.back(); } }
+    Text {
+        text: title;
+        font-size: 19px;
+        font-weight: 700;
+        color: white;
+        vertical-alignment: center;
+    }
+    Rectangle { horizontal-stretch: 1; background: transparent; }
+}
+
+// Small fixed-height control for settings rows (LineEdits/ComboBoxes were
+// stretching to fill the page height before).
+component FieldLabel inherits Text {
+    font-size: 13px;
+    font-weight: 600;
+    color: #dddddd;
+}
+
 export struct GalleryItem {
     name: string,
     path: string,
@@ -10,6 +58,9 @@ export struct GalleryItem {
 component HudButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
+    // Glyph size independent of the (fixed 52px) container, so an icon
+    // can be made bigger without enlarging its button.
+    in property <length> glyph-size: 24px;
     callback clicked();
     width: 52px;
     height: 52px;
@@ -20,7 +71,7 @@ component HudButton inherits Rectangle {
     Text {
         text: label;
         color: active ? black : white;
-        font-size: 24px;
+        font-size: root.glyph-size;
         horizontal-alignment: center;
         vertical-alignment: center;
         width: 100%;
@@ -207,8 +258,8 @@ export component MainWindow inherits Window {
         HorizontalBox {
             x: 64px; y: 26px;
             spacing: 8px;
-            HudButton { label: "▦"; clicked => { root.show-page(1); } }
-            HudButton { label: "⚙"; clicked => { root.show-page(2); } }
+            HudButton { label: "🖼"; glyph-size: 26px; clicked => { root.show-page(1); } }
+            HudButton { label: "⚙"; glyph-size: 36px; clicked => { root.show-page(2); } }
             HudButton { label: "⇆"; active: root.mirrored; clicked => { root.toggle-mirror(); } }
             HudButton { label: root.muted ? "♪̸" : "♪"; active: !root.muted; clicked => { root.toggle-mute(); } }
         }
@@ -223,9 +274,14 @@ export component MainWindow inherits Window {
             horizontal-alignment: center;
         }
 
-        // Right: REC indicator + fullscreen
+        // Right: REC indicator + fullscreen. Fixed-width, right-aligned box
+        // ending 64px from the edge — mirroring the left button cluster
+        // (was x: width-230px with no alignment, leaving the fullscreen
+        // button ~178px in from the right even when not recording).
         HorizontalBox {
             x: parent.width - 230px; y: 26px;
+            width: 166px;
+            alignment: end;
             spacing: 10px;
             if root.recording : HorizontalBox {
                 spacing: 6px;
@@ -371,28 +427,41 @@ export component MainWindow inherits Window {
 
     if root.page == 2 : VerticalLayout {
         padding: 16px;
-        spacing: 10px;
+        spacing: 12px;
+        PageHeader { title: "Settings"; back => { root.show-page(0); } }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                // Pack rows at the top with even spacing. Without this the
+                // layout distributes the ScrollView's extra height as huge
+                // gaps between label/field pairs.
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: start;
+                FieldLabel { text: "Output folder"; }
+                LineEdit { text <=> root.output-dir; height: 38px; }
+                FieldLabel { text: "File name prefix (timestamp is appended)"; }
+                LineEdit { text <=> root.name-prefix; height: 38px; }
+                CheckBox { text: "Shutter sound on photo capture"; checked <=> root.shutter-sound; height: 30px; }
+                CheckBox { text: "Mute microphone in video recordings"; checked <=> root.muted; height: 30px; }
+                FieldLabel { text: "Microphone (also in the preview picker)"; }
+                ComboBox {
+                    height: 38px;
+                    model: root.mics;
+                    current-index <=> root.mic-index;
+                    selected(value) => { root.mic-changed(root.mic-index); focus-item.focus(); }
+                }
+                FieldLabel { text: "Shortcuts"; }
+                Text { text: "Space — capture photo\nR — start/stop video recording\nF — fullscreen preview\nM — mirror mode\nG — gallery   •   Esc — back to camera"; color: #cccccc; font-size: 13px; wrap: word-wrap; }
+                FieldLabel { text: "Camera info"; }
+                Text { text: root.camera-info; color: #aaaaaa; font-size: 13px; wrap: word-wrap; }
+            }
+        }
+        // Footer: Save pinned bottom-right, not stretched across the page.
         HorizontalBox {
-            spacing: 8px;
-            Button { text: "← Camera"; clicked => { root.show-page(0); } }
-            Text { text: "Settings"; font-size: 18px; font-weight: 700; color: white; vertical-alignment: center; }
+            alignment: end;
+            spacing: 10px;
+            Button { text: "Save settings"; width: 180px; height: 40px; clicked => { root.save-settings(); } }
         }
-        Text { text: "Output folder"; font-weight: 600; color: white; }
-        LineEdit { text <=> root.output-dir; }
-        Text { text: "File name prefix (timestamp is appended)"; font-weight: 600; color: white; }
-        LineEdit { text <=> root.name-prefix; }
-        CheckBox { text: "Shutter sound on photo capture"; checked <=> root.shutter-sound; }
-        CheckBox { text: "Mute microphone in video recordings"; checked <=> root.muted; }
-        Text { text: "Microphone (also in the preview picker)"; font-weight: 600; color: white; }
-        ComboBox {
-            model: root.mics;
-            current-index <=> root.mic-index;
-            selected(value) => { root.mic-changed(root.mic-index); }
-        }
-        Text { text: "Shortcuts"; font-weight: 600; color: white; }
-        Text { text: "Space — capture photo\nR — start/stop video recording\nF — fullscreen preview\nM — mirror mode\nG — gallery   •   Esc — back to camera"; color: #cccccc; wrap: word-wrap; }
-        Text { text: "Camera info"; font-weight: 600; color: white; }
-        Text { text: root.camera-info; color: #aaaaaa; wrap: word-wrap; }
-        Button { text: "Save settings"; clicked => { root.save-settings(); } }
     }
 }
