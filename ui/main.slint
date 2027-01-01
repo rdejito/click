@@ -128,6 +128,7 @@ component FocusCorner inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    forward-focus: focus-item;
     title: "click — camera";
     preferred-width: 960px;
     preferred-height: 640px;
@@ -174,24 +175,66 @@ export component MainWindow inherits Window {
     callback delete-selected();
     callback compress-selected();
     callback toggle-playback();
+    callback navigate-item(int);
+    callback select-all();
+    property <int> gallery-cols: Math.max(2, Math.min(6, Math.floor(root.width / 200px)));
     callback delete-item(string);
     callback camera-changed(int);
     callback toggle-mute();
     callback mic-changed(int);
     callback save-settings();
     callback refresh-gallery();
-    property <int> gallery-cols: Math.max(2, Math.min(6, Math.floor(root.width / 200px)));
 
+    // Keyboard focus lives here by default (forward-focus + init below);
+    // without this the scope never received key-pressed at all, so the
+    // shortcuts were dead. Focused text fields/combo boxes still get
+    // their keys first, as focus moves to them on click.
     focus-item := FocusScope {
         key-pressed(event) => {
-            if (event.text == " ") { root.capture-photo(); accept }
-            else if (event.text == "r" || event.text == "R") { root.toggle-record(); accept }
-            else if (event.text == "f" || event.text == "F") { root.toggle-fullscreen(); accept }
-            else if (event.text == "m" || event.text == "M") { root.toggle-mirror(); accept }
-            else if (event.text == "g" || event.text == "G") { root.show-page(1); accept }
-            else if (event.text == "Escape") { root.show-page(0); accept }
+            if (root.show-viewer) {
+                if (event.text == "Escape") { root.show-viewer = false; accept }
+                else if ((event.text == " " || event.text == "k" || event.text == "K") && root.selected-is-video) { root.toggle-playback(); accept }
+                else if (event.text == "Delete" || event.text == "Backspace") {
+                    root.delete-item(root.selected-path);
+                    root.show-viewer = false;
+                    accept
+                }
+                else if (event.text == "Left" || event.text == "LeftArrow" || event.text == "ArrowLeft") { root.navigate-item(-1); accept }
+                else if (event.text == "Right" || event.text == "RightArrow" || event.text == "ArrowRight") { root.navigate-item(1); accept }
+                else { reject }
+            } else if (root.page == 0) {
+                if (event.text == " ") { root.capture-photo(); accept }
+                else if (event.text == "r" || event.text == "R") { root.toggle-record(); accept }
+                else if (event.text == "f" || event.text == "F") { root.toggle-fullscreen(); accept }
+                else if (event.text == "m" || event.text == "M") { root.toggle-mirror(); accept }
+                else if (event.text == "g" || event.text == "G") { root.show-page(1); accept }
+                else if (event.text == "s" || event.text == "S") { root.show-page(2); accept }
+                else { reject }
+            } else if (root.page == 1) {
+                if (event.text == "Escape" || event.text == "g" || event.text == "G") { root.show-page(0); accept }
+                else if (event.text == "s" || event.text == "S") { root.toggle-select-mode(); accept }
+                else if (event.modifiers.control && (event.text == "a" || event.text == "A")) { root.select-all(); accept }
+                else if ((event.text == "Delete" || event.text == "Backspace") && root.select-mode && root.selected-count > 0) { root.delete-selected(); accept }
+                else if ((event.text == "c" || event.text == "C") && root.select-mode && root.selected-count > 0) { root.compress-selected(); accept }
+                else { reject }
+            } else if (root.page == 2) {
+                if (event.text == "Escape") { root.show-page(0); accept }
+                else if (event.modifiers.control && (event.text == "s" || event.text == "S")) { root.save-settings(); accept }
+                else { reject }
+            }
             else { reject }
         }
+    }
+
+    init => { focus-item.focus(); }
+
+    // Returning to the camera page (or opening the viewer) reclaims
+    // keyboard focus for the shortcut scope.
+    changed page => {
+        if (root.page == 0) { focus-item.focus(); }
+    }
+    changed show-viewer => {
+        if (root.show-viewer) { focus-item.focus(); }
     }
 
     if root.page == 0 : Rectangle {
@@ -329,14 +372,14 @@ export component MainWindow inherits Window {
                 height: 36px;
                 model: root.cameras;
                 current-index <=> root.camera-index;
-                selected(value) => { root.camera-changed(root.camera-index); }
+                selected(value) => { root.camera-changed(root.camera-index); focus-item.focus(); }
             }
             ComboBox {
                 width: 210px;
                 height: 36px;
                 model: root.mics;
                 current-index <=> root.mic-index;
-                selected(value) => { root.mic-changed(root.mic-index); }
+                selected(value) => { root.mic-changed(root.mic-index); focus-item.focus(); }
             }
             Text {
                 text: root.camera-info;
@@ -614,7 +657,7 @@ export component MainWindow inherits Window {
                     selected(value) => { root.mic-changed(root.mic-index); focus-item.focus(); }
                 }
                 FieldLabel { text: "Shortcuts"; }
-                Text { text: "Space — capture photo\nR — start/stop video recording\nF — fullscreen preview\nM — mirror mode\nG — gallery   •   Esc — back to camera"; color: #cccccc; font-size: 13px; wrap: word-wrap; }
+                Text { text: "Camera:  Space — capture photo\nR — start/stop video recording\nF — fullscreen preview\nM — mirror mode\nG — gallery   •   S — settings   •   Esc — back\nGallery:  S — select mode\nCtrl+A — select all   •   Del — delete selected   •   C — compress selected\nViewer:  Space/K — play-pause   •   ←/→ — prev/next   •   Del — delete   •   Esc — close\nSettings:  Ctrl+S — save settings"; color: #cccccc; font-size: 13px; wrap: word-wrap; }
                 FieldLabel { text: "Camera info"; }
                 Text { text: root.camera-info; color: #aaaaaa; font-size: 13px; wrap: word-wrap; }
             }

@@ -53,11 +53,6 @@ pub fn collect_items(dir: &str, selected: &std::collections::HashSet<String>) ->
     items
 }
 
-
-
-
-
-
 /// Full-size (capped) picture for the gallery viewer popup.
 pub fn load_picture(path: &str) -> Image {
     let Ok(img) = image::open(path) else { return Image::default() };
@@ -68,11 +63,9 @@ pub fn load_picture(path: &str) -> Image {
     Image::from_rgba8(buf)
 }
 
-
 /// Cached frame grab (at ~1s) so video tiles aren't blank; regenerates
 /// only when the source file changes. Falls back to an empty image.
 pub fn video_poster(path: &str) -> Image { video_thumbnail(Path::new(path)) }
-
 
 fn video_thumbnail(path: &Path) -> Image {
     use std::hash::{Hash, Hasher};
@@ -101,7 +94,6 @@ fn video_thumbnail(path: &Path) -> Image {
     if cached.exists() { thumbnail(&cached) } else { Image::default() }
 }
 
-
 /// (width, height) of a video via ffprobe, for sizing playback frames.
 pub fn probe_dims(path: &str) -> Option<(u32, u32)> {
     let out = std::process::Command::new("ffprobe")
@@ -114,7 +106,6 @@ pub fn probe_dims(path: &str) -> Option<(u32, u32)> {
     let h: u32 = it.next()?.trim().parse().ok()?;
     Some((w, h))
 }
-
 
 /// Average frame rate (e.g. 30.0), for pacing decoded frames in sync
 /// with the audio track during in-app playback.
@@ -135,7 +126,6 @@ pub fn probe_fps(path: &str) -> f64 {
     30.0
 }
 
-
 fn thumbnail(path: &Path) -> Image {
     let Ok(img) = image::open(path) else { return Image::default() };
     let thumb = img.thumbnail(320, 200).to_rgba8();
@@ -152,7 +142,6 @@ pub fn open_path(path: &str) -> Result<(), String> {
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
-
 
 /// Compress one file in place (via a temp file): photos are re-encoded as
 /// JPEG q82, videos re-encoded with x264 CRF 28. Returns (old, new) sizes.
@@ -196,7 +185,6 @@ pub fn compress_path(path: &str) -> Result<(u64, u64), String> {
         Ok((old, new_size))
     }
 }
-
 
 pub fn delete_path(path: &str) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())

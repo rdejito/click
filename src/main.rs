@@ -540,7 +540,6 @@ fn main() {
             }
         });
     }
-
     {
         let ui_weak = ui.as_weak();
         let player_v = video_player.clone();
@@ -549,7 +548,35 @@ fn main() {
             show_item(&ui, &player_v, &path.to_string());
         });
     }
-
+    {
+        let ui_weak = ui.as_weak();
+        let player_v = video_player.clone();
+        let settings_c = settings.clone();
+        ui.on_navigate_item(move |delta| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let dir = settings_c.borrow().output_dir.clone();
+            let items = collect_items(&dir, &gallery::selected_snapshot());
+            if items.is_empty() { return; }
+            let cur = ui.get_selected_path().to_string();
+            let idx = items.iter().position(|i| i.path.to_string() == cur).unwrap_or(0) as i32;
+            let next = (idx + delta).rem_euclid(items.len() as i32) as usize;
+            show_item(&ui, &player_v, &items[next].path.to_string());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_select_all(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if !ui.get_select_mode() { ui.set_select_mode(true); }
+            let dir = settings_c.borrow().output_dir.clone();
+            let paths: Vec<String> = collect_items(&dir, &gallery::selected_snapshot())
+                .iter().map(|i| i.path.to_string()).collect();
+            let n = gallery::select_all_paths(paths);
+            ui.set_selected_count(n as i32);
+            refresh_gallery(&ui, &settings_c.borrow());
+        });
+    }
     {
         let ui_weak = ui.as_weak();
         let settings_c = settings.clone();
@@ -561,7 +588,6 @@ fn main() {
             }
         });
     }
-
 
     // --- Gallery Select mode: multi-delete / compress ---
     {
