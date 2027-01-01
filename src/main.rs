@@ -390,6 +390,82 @@ fn main() {
     }
 
 
+    // --- Gallery Select mode: multi-delete / compress ---
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_toggle_select_mode(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let on = !ui.get_select_mode();
+            if !on { gallery::clear_selected(); ui.set_selected_count(0); }
+            ui.set_select_mode(on);
+            refresh_gallery(&ui, &settings_c.borrow());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_toggle_selected(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let n = gallery::toggle_selected(&path.to_string());
+            ui.set_selected_count(n as i32);
+            refresh_gallery(&ui, &settings_c.borrow());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_delete_selected(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let paths = gallery::selected_paths();
+            let mut failed = 0;
+            for p in &paths { if delete_path(p).is_err() { failed += 1; } }
+            gallery::clear_selected();
+            ui.set_selected_count(0);
+            ui.set_select_mode(false);
+            refresh_gallery(&ui, &settings_c.borrow());
+            ui.set_toast(if failed == 0 {
+                format!("Deleted {} item(s).", paths.len()).into()
+            } else {
+                format!("Deleted {} item(s), {} failed.", paths.len() - failed, failed).into()
+            });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_compress_selected(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let paths = gallery::selected_paths();
+            if paths.is_empty() { return; }
+            gallery::clear_selected();
+            ui.set_selected_count(0);
+            ui.set_select_mode(false);
+            refresh_gallery(&ui, &settings_c.borrow());
+            ui.set_toast(format!("Compressing {} item(s)…", paths.len()).into());
+            let ui_weak2 = ui.as_weak();
+            let dir2 = settings_c.borrow().output_dir.clone();
+            std::thread::spawn(move || {
+                let (mut saved, mut done, mut failed) = (0u64, 0u64, 0u64);
+                for p in &paths {
+                    match gallery::compress_path(p) {
+                        Ok((old, new)) => { saved += old.saturating_sub(new); done += 1; }
+                        Err(_) => failed += 1,
+                    }
+                }
+                let msg = format!("Compressed {done} item(s), saved {:.1} MB{}",
+                    saved as f64 / 1_048_576.0,
+                    if failed > 0 { format!(", {failed} failed") } else { String::new() });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_weak2.upgrade() else { return };
+                    let items = collect_items(&dir2, &gallery::selected_snapshot());
+                    ui.set_gallery(ModelRc::new(VecModel::from(items)));
+                    ui.set_toast(msg.into());
+                });
+            });
+        });
+    }
+
     ui.run().unwrap();
 }
 
@@ -424,7 +500,7 @@ fn set_preview(ui: &MainWindow, frame: &Frame) {
 }
 
 fn refresh_gallery(ui: &MainWindow, settings: &Settings) {
-    let items = collect_items(&settings.output_dir);
+    let items = collect_items(&settings.output_dir, &gallery::selected_snapshot());
     ui.set_gallery(ModelRc::new(VecModel::from(items)));
 }
 

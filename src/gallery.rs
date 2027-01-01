@@ -2,7 +2,35 @@ use crate::GalleryItem;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::path::Path;
 
-pub fn collect_items(dir: &str) -> Vec<GalleryItem> {
+thread_local! {
+    /// Paths ticked in gallery Select mode (UI is single-threaded).
+    static SELECTED: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+pub fn selected_snapshot() -> std::collections::HashSet<String> {
+    SELECTED.with(|s| s.borrow().clone())
+}
+pub fn toggle_selected(path: &str) -> usize {
+    SELECTED.with(|s| {
+        let mut set = s.borrow_mut();
+        if !set.remove(path) { set.insert(path.to_string()); }
+        set.len()
+    })
+}
+pub fn clear_selected() { SELECTED.with(|s| s.borrow_mut().clear()); }
+pub fn select_all_paths(paths: Vec<String>) -> usize {
+    SELECTED.with(|s| {
+        let mut set = s.borrow_mut();
+        *set = paths.into_iter().collect();
+        set.len()
+    })
+}
+pub fn selected_paths() -> Vec<String> {
+    SELECTED.with(|s| s.borrow().iter().cloned().collect())
+}
+
+pub fn collect_items(dir: &str, selected: &std::collections::HashSet<String>) -> Vec<GalleryItem> {
     let mut items = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else { return items };
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
@@ -19,6 +47,7 @@ pub fn collect_items(dir: &str) -> Vec<GalleryItem> {
             path: p.to_string_lossy().into_owned().into(),
             thumb,
             is_video,
+            selected: selected.contains(&p.to_string_lossy().into_owned()),
         });
     }
     items
@@ -55,6 +84,50 @@ pub fn open_path(path: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+
+/// Compress one file in place (via a temp file): photos are re-encoded as
+/// JPEG q82, videos re-encoded with x264 CRF 28. Returns (old, new) sizes.
+pub fn compress_path(path: &str) -> Result<(u64, u64), String> {
+    let p = Path::new(path);
+    let old = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let ext = p.extension().and_then(|e| e.to_str()).map(|s| s.to_lowercase()).unwrap_or_default();
+    let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov");
+    let tmp_ext = if is_video { "mp4" } else { "jpg" };
+    let tmp = p.with_extension(format!("compressed.{tmp_ext}"));
+    if is_video {
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i", path,
+                   "-c:v", "libx264", "-crf", "28", "-preset", "fast",
+                   "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"])
+            .arg(&tmp).status().map_err(|e| e.to_string())?;
+        if !st.success() { let _ = std::fs::remove_file(&tmp); return Err("ffmpeg failed".into()); }
+        let new_size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if new_size >= old && old > 0 { let _ = std::fs::remove_file(&tmp); return Ok((old, old)); }
+        std::fs::rename(&tmp, p).map_err(|e| e.to_string())?;
+        Ok((old, new_size))
+    } else {
+        let img = image::open(path).map_err(|e| e.to_string())?;
+        let rgb = img.to_rgb8();
+        let mut buf = Vec::new();
+        {
+            use image::ImageEncoder;
+            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
+            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&tmp, &buf).map_err(|e| e.to_string())?;
+        let new_size = buf.len() as u64;
+        if new_size >= old && old > 0 && tmp.extension().and_then(|e| e.to_str()) == Some(ext.as_str()) {
+            let _ = std::fs::remove_file(&tmp); return Ok((old, old));
+        }
+        // Replace the original (renaming .png -> .jpg when needed).
+        let dest = p.with_extension("jpg");
+        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        if dest != p { let _ = std::fs::remove_file(p); }
+        Ok((old, new_size))
+    }
 }
 
 
