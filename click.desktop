@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Click
+GenericName=Camera
+Comment=A lightweight desktop camera app
+Exec=click
+Icon=click
+Terminal=false
+Categories=Graphics;Photography;Utility;
+Keywords=camera;photo;video;webcam;record;
+StartupWMClass=click

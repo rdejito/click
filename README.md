@@ -41,6 +41,21 @@ playback.
 - Runtime helpers: `ffmpeg`/`ffprobe`, `paplay`, `pactl` (PulseAudio/PipeWire)
 - GTK/Wayland or X11 libraries as required by Slint/winit on your distro
 
+## Install
+
+Download the tarball from the [latest release](https://github.com/rdejito/click/releases/latest),
+then:
+
+```sh
+tar -xzf click-*-linux-x86_64.tar.gz
+cd click-*/
+./install.sh
+```
+
+This installs the binary to `~/.local/bin`, the icon to
+`~/.local/share/icons/hicolor/scalable/apps`, and a **Click** desktop entry
+to `~/.local/share/applications` — launch it from your application menu.
+
 ## Build & run
 
 ```sh
