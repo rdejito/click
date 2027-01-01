@@ -41,7 +41,7 @@ pub fn collect_items(dir: &str, selected: &std::collections::HashSet<String>) ->
         let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov");
         let is_photo = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
         if !is_photo && !is_video { continue; }
-        let thumb = if is_photo { thumbnail(&p) } else { slint::Image::default() };
+        let thumb = if is_photo { thumbnail(&p) } else { video_thumbnail(&p) };
         items.push(GalleryItem {
             name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default().into(),
             path: p.to_string_lossy().into_owned().into(),
@@ -66,6 +66,73 @@ pub fn load_picture(path: &str) -> Image {
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
     buf.make_mut_bytes().copy_from_slice(pic.as_raw());
     Image::from_rgba8(buf)
+}
+
+
+/// Cached frame grab (at ~1s) so video tiles aren't blank; regenerates
+/// only when the source file changes. Falls back to an empty image.
+pub fn video_poster(path: &str) -> Image { video_thumbnail(Path::new(path)) }
+
+
+fn video_thumbnail(path: &Path) -> Image {
+    use std::hash::{Hash, Hasher};
+    let cache_dir = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache")
+        })
+        .join("click/thumbs");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.to_string_lossy().hash(&mut h);
+    if let Ok(m) = std::fs::metadata(path) {
+        if let Ok(t) = m.modified() { t.hash(&mut h); }
+        m.len().hash(&mut h);
+    }
+    let cached = cache_dir.join(format!("{:x}.png", h.finish()));
+    // Cache key already includes source mtime+size, so existence = fresh.
+    let fresh = cached.exists();
+    if !fresh {
+        let _ = std::process::Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-ss", "1", "-i"])
+            .arg(path).args(["-frames:v", "1", "-vf", "scale=320:-2"])
+            .arg(&cached).status();
+    }
+    if cached.exists() { thumbnail(&cached) } else { Image::default() }
+}
+
+
+/// (width, height) of a video via ffprobe, for sizing playback frames.
+pub fn probe_dims(path: &str) -> Option<(u32, u32)> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0",
+               "-show_entries", "stream=width,height", "-of", "csv=p=0", path])
+        .output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.trim().split(',');
+    let w: u32 = it.next()?.trim().parse().ok()?;
+    let h: u32 = it.next()?.trim().parse().ok()?;
+    Some((w, h))
+}
+
+
+/// Average frame rate (e.g. 30.0), for pacing decoded frames in sync
+/// with the audio track during in-app playback.
+pub fn probe_fps(path: &str) -> f64 {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0",
+               "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", path])
+        .output().ok();
+    let Some(out) = out else { return 30.0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for part in text.trim().split(',') {
+        let mut it = part.trim().split('/');
+        let (Some(n), Some(d)) = (it.next(), it.next()) else { continue };
+        if let (Ok(n), Ok(d)) = (n.parse::<f64>(), d.parse::<f64>()) {
+            if d > 0.0 && n > 0.0 { return n / d; }
+        }
+    }
+    30.0
 }
 
 

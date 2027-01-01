@@ -151,6 +151,7 @@ export component MainWindow inherits Window {
     in property <bool> selected-is-video;
     in-out property <bool> show-viewer: false;
     in-out property <bool> select-mode: false;
+    in-out property <bool> video-playing: false;
     in property <int> selected-count: 0;
     in-out property <string> output-dir;
     in-out property <string> name-prefix;
@@ -172,6 +173,7 @@ export component MainWindow inherits Window {
     callback toggle-select-mode();
     callback delete-selected();
     callback compress-selected();
+    callback toggle-playback();
     callback delete-item(string);
     callback camera-changed(int);
     callback toggle-mute();
@@ -547,21 +549,33 @@ export component MainWindow inherits Window {
                     close-touch := TouchArea { clicked => { root.show-viewer = false; } }
                 }
             }
-            if root.selected-is-video : Rectangle {
-                height: 320px;
-                background: #141414;
-                border-radius: 12px;
-                border-width: 1px;
-                border-color: #2a2a2a;
-                VerticalLayout {
+            if root.selected-is-video : VerticalLayout {
+                spacing: 10px;
+                alignment: center;
+                Image {
+                    source: root.selected-image;
+                    max-width: root.width - 64px;
+                    max-height: root.height - 180px;
+                    image-fit: contain;
+                }
+                HorizontalBox {
                     alignment: center;
-                    spacing: 12px;
-                    Text { text: "▶"; font-size: 48px; color: white; horizontal-alignment: center; }
-                    Text { text: "Video preview isn't available here — open it externally."; color: #aaaaaa; font-size: 13px; horizontal-alignment: center; }
-                    HorizontalBox {
-                        alignment: center;
-                        Button { text: "Open video"; width: 150px; height: 38px; clicked => { root.open-item(root.selected-path); } }
+                    spacing: 10px;
+                    Button {
+                        text: root.video-playing ? "❚❚ Pause" : "▶ Play";
+                        width: 130px; height: 38px;
+                        clicked => { root.toggle-playback(); }
                     }
+                    Button {
+                        text: "Open externally";
+                        width: 160px; height: 38px;
+                        clicked => { root.open-item(root.selected-path); }
+                    }
+                }
+                Text {
+                    text: "In-app preview with sound.";
+                    color: #777777; font-size: 11px;
+                    horizontal-alignment: center;
                 }
             }
             if !root.selected-is-video : Image {

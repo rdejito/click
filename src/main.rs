@@ -55,6 +55,124 @@ impl Recorder {
     }
 }
 
+/// In-app video playback: two ffmpeg processes (video→raw RGBA pipe,
+/// audio→raw s16 pipe→paplay) paced to a shared start instant so A/V
+/// stay in sync; the UI timer polls frames (never blocks). Pausing
+/// SIGSTOPs the helper processes. `stop` tells the threads to die when
+/// the viewer closes and this is dropped.
+struct VideoPlayer {
+    rx: std::sync::mpsc::Receiver<(Vec<u8>, u32, u32)>,
+    paused: bool,
+    pids: Vec<u32>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for VideoPlayer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn start_video_player(path: &str) -> Option<VideoPlayer> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (w, h) = gallery::probe_dims(path)?;
+    let fps = gallery::probe_fps(path).clamp(1.0, 240.0);
+    let out_w = w.min(854);
+    let out_h = (((h as u64 * out_w as u64 / w as u64) / 2) * 2).max(2) as u32;
+    let frame_bytes = (out_w * out_h * 4) as usize;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, u32)>(4);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let mut pids = Vec::new();
+
+    // --- video pipeline ---
+    let mut vchild = Command::new("ffmpeg")
+        .args(["-v", "error", "-i", path,
+               "-vf", &format!("scale={out_w}:{out_h}"),
+               "-f", "rawvideo", "-pix_fmt", "rgba", "-an", "pipe:1"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().ok()?;
+    pids.push(vchild.id());
+    let mut vout = vchild.stdout.take().unwrap();
+    let stop_v = stop.clone();
+    std::thread::spawn(move || {
+        let frame_dur = Duration::from_secs_f64(1.0 / fps);
+        let mut buf = vec![0u8; frame_bytes];
+        let mut n = 0u64;
+        loop {
+            if stop_v.load(Ordering::SeqCst) { break; }
+            if vout.read_exact(&mut buf).is_err() { break; }
+            // Pace to wall-clock so frames don't race ahead of the audio.
+            let target = start + frame_dur * n as u32;
+            let now = Instant::now();
+            if target > now { std::thread::sleep(target - now); }
+            if tx.send((buf.clone(), out_w, out_h)).is_err() { break; } // viewer closed
+            n += 1;
+        }
+        stop_v.store(true, Ordering::SeqCst);
+        let _ = vchild.kill();
+        let _ = vchild.wait();
+    });
+
+    // --- audio pipeline: ffmpeg s16 -> paplay, paced in 100ms chunks ---
+    if let (Ok(mut achild), Ok(mut player)) = (
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i", path, "-vn", "-f", "s16le", "-ac", "1", "-ar", "44100", "pipe:1"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn(),
+        Command::new("paplay")
+            .args(["--raw", "--format=s16le", "--channels=1", "--rate=44100"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(),
+    ) {
+        pids.push(achild.id());
+        pids.push(player.id());
+        let mut ain = achild.stdout.take().unwrap();
+        let mut pin = player.stdin.take().unwrap();
+        let stop_a = stop.clone();
+        std::thread::spawn(move || {
+            // 4410 samples = 100ms of mono s16 audio.
+            let mut buf = vec![0u8; 4410 * 2];
+            let mut n = 0u64;
+            loop {
+                if stop_a.load(Ordering::SeqCst) { break; }
+                if ain.read_exact(&mut buf).is_err() { break; }
+                let target = start + Duration::from_millis(100) * n as u32;
+                let now = Instant::now();
+                if target > now { std::thread::sleep(target - now); }
+                if pin.write_all(&buf).is_err() { break; }
+                n += 1;
+            }
+            let _ = achild.kill();
+            let _ = player.kill();
+            let _ = achild.wait();
+            let _ = player.wait();
+        });
+    }
+    Some(VideoPlayer { rx, paused: false, pids, stop })
+}
+
+/// Populate the viewer popup for `path` (photo or video) and open it.
+fn show_item(ui: &MainWindow, player: &Rc<RefCell<Option<VideoPlayer>>>, p: &str) {
+    let ext = std::path::Path::new(p)
+        .extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov");
+    let name = std::path::Path::new(p)
+        .file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    ui.set_selected_is_video(is_video);
+    ui.set_selected_name(name.into());
+    ui.set_selected_path(p.to_string().into());
+    if is_video {
+        ui.set_selected_image(gallery::video_poster(p));
+        let pl = start_video_player(p);
+        ui.set_video_playing(pl.is_some());
+        *player.borrow_mut() = pl;
+    } else {
+        *player.borrow_mut() = None;
+        ui.set_video_playing(false);
+        ui.set_selected_image(gallery::load_picture(p));
+    }
+    ui.set_show_viewer(true);
+}
+
 fn main() {
     let settings = Rc::new(RefCell::new(Settings::load()));
     let cam = Rc::new(RefCell::new(CameraService::new()));
@@ -108,6 +226,8 @@ fn main() {
     let toast_seen: Rc<RefCell<(String, Instant)>> =
         Rc::new(RefCell::new((String::new(), Instant::now())));
     let toast_seen_c = toast_seen.clone();
+    let video_player: Rc<RefCell<Option<VideoPlayer>>> = Rc::new(RefCell::new(None));
+    let player_c = video_player.clone();
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
         let Some(ui) = ui_weak.upgrade() else { return };
@@ -150,6 +270,43 @@ fn main() {
             ui.set_rec_time(format!("{:02}:{:02}", secs / 60, secs % 60).into());
         } else {
             ui.set_rec_time("00:00".into());
+        }
+        // Poll the video decode thread; drop it when the viewer closes.
+        {
+            use std::sync::mpsc::TryRecvError;
+            if !ui.get_show_viewer() {
+                *player_c.borrow_mut() = None;
+            } else {
+                let mut latest = None;
+                let mut ended = false;
+                let mut has_player = false;
+                {
+                    let pl = player_c.borrow();
+                    if let Some(p) = pl.as_ref() {
+                        has_player = true;
+                        if !p.paused {
+                            loop {
+                                match p.rx.try_recv() {
+                                    Ok(f) => latest = Some(f),
+                                    Err(TryRecvError::Empty) => break,
+                                    Err(TryRecvError::Disconnected) => { ended = true; break; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ended {
+                    *player_c.borrow_mut() = None;
+                    ui.set_video_playing(false);
+                } else if let Some((rgba, w, h)) = latest {
+                    if rgba.len() == (w * h * 4) as usize {
+                        let mut buf = SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
+                        buf.make_mut_bytes().copy_from_slice(&rgba);
+                        ui.set_selected_image(slint::Image::from_rgba8(buf));
+                    }
+                }
+                let _ = has_player;
+            }
         }
         let cur = ui.get_toast().to_string();
         let mut seen = toast_seen_c.borrow_mut();
@@ -358,25 +515,41 @@ fn main() {
     ui.on_open_item(|path| { let _ = open_path(&path.to_string()); });
     {
         let ui_weak = ui.as_weak();
-        ui.on_view_item(move |path| {
+        let player_t = video_player.clone();
+        ui.on_toggle_playback(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let p = path.to_string();
-            let ext = std::path::Path::new(&p)
-                .extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov");
-            let name = std::path::Path::new(&p)
-                .file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            ui.set_selected_is_video(is_video);
-            ui.set_selected_name(name.into());
-            ui.set_selected_path(p.clone().into());
-            ui.set_selected_image(if is_video {
-                slint::Image::default()
-            } else {
-                gallery::load_picture(&p)
-            });
-            ui.set_show_viewer(true);
+            let mut pl = player_t.borrow_mut();
+            if let Some(p) = pl.as_mut() {
+                p.paused = !p.paused;
+                let paused = p.paused;
+                // Freeze/thaw ffmpeg+paplay together so A/V stay synced.
+                let sig = if paused { "STOP" } else { "CONT" };
+                for pid in &p.pids {
+                    let _ = Command::new("kill").args([sig, &pid.to_string()])
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                        .status();
+                }
+                drop(pl);
+                ui.set_video_playing(!paused);
+            } else if ui.get_selected_is_video() {
+                // Ended (or never started): restart from the beginning.
+                let path = ui.get_selected_path().to_string();
+                let player = start_video_player(&path);
+                ui.set_video_playing(player.is_some());
+                *pl = player;
+            }
         });
     }
+
+    {
+        let ui_weak = ui.as_weak();
+        let player_v = video_player.clone();
+        ui.on_view_item(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            show_item(&ui, &player_v, &path.to_string());
+        });
+    }
+
     {
         let ui_weak = ui.as_weak();
         let settings_c = settings.clone();
