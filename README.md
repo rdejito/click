@@ -8,6 +8,9 @@ playback.
 ## Showcase
 
 <p>
+  <img src="assets/showcase/preview.png" alt="Camera preview" width="100%">
+</p>
+<p>
   <img src="assets/showcase/gallery.png" alt="Gallery grid" width="100%">
 </p>
 <p>
