@@ -5,6 +5,17 @@ A lightweight desktop camera app built with [Slint](https://slint.dev) and
 video recording with microphone audio, and a built-in gallery with in-app
 playback.
 
+## Showcase
+
+<p>
+  <img src="assets/showcase/gallery.png" alt="Gallery grid" width="100%">
+</p>
+<p>
+  <img src="assets/showcase/select-mode.png" alt="Gallery select mode" width="49%">
+  <img src="assets/showcase/settings.png" alt="Settings" width="49%">
+</p>
+<em>Sample photos via <a href="https://picsum.photos">Lorem Picsum</a> (free placeholder photography).</em>
+
 ## Features
 
 - **Capture** — 30 fps preview, tap Space (or the shutter button) for a photo,
@@ -56,3 +67,7 @@ Captures are saved to `~/Pictures/click` by default (configurable in Settings).
 - `src/audio.rs` — PipeWire/PulseAudio source enumeration and gain control
 - `src/settings.rs` — persisted settings and photo saving
 - `ui/main.slint` — the entire UI
+
+## License
+
+MIT — see [LICENSE](LICENSE).
