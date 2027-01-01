@@ -16,7 +16,28 @@ mkdir -p "$bin_dir" "$data_dir/applications" "$data_dir/icons/hicolor/scalable/a
 
 install -m 0755 "$here/click" "$bin_dir/click"
 install -m 0644 "$here/click.svg" "$data_dir/icons/hicolor/scalable/apps/click.svg"
-install -m 0644 "$here/click.desktop" "$data_dir/applications/click.desktop"
+#absolute Exec path: GUI session PATH often lacks ~/.local/bin, and some
+# launchers (wofi) then hide entries whose binary they cannot resolve.
+sed "s|^Exec=click$|Exec=$bin_dir/click|" "$here/click.desktop" > "$data_dir/applications/click.desktop"
+chmod 0644 "$data_dir/applications/click.desktop"
+
+# hicolor needs an index.theme before gtk-update-icon-cache will index it
+if [ ! -f "$data_dir/icons/hicolor/index.theme" ]; then
+    cat > "$data_dir/icons/hicolor/index.theme" <<'EOF'
+[Icon Theme]
+Name=hicolor
+Comment=Local icon theme
+Directories=scalable/apps
+EOF
+    cat >> "$data_dir/icons/hicolor/index.theme" <<'EOF'
+
+[scalable/apps]
+Size=48
+MinSize=16
+MaxSize=256
+Type=Scalable
+EOF
+fi
 
 command -v gtk-update-icon-cache >/dev/null 2>&1 && \
     gtk-update-icon-cache -q "$data_dir/icons/hicolor" 2>/dev/null || true
