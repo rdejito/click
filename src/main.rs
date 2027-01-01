@@ -3,7 +3,7 @@ mod camera;
 mod gallery;
 mod settings;
 
-use camera::{CameraService, Frame};
+use camera::{flip_horizontal, CameraService, Frame};
 use gallery::{collect_items, open_path, delete_path};
 use settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedPixelBuffer, VecModel};
@@ -24,6 +24,11 @@ struct Recorder {
     started: Instant,
     frames_written: u64,
     last_rgba: Vec<u8>,
+    /// Mirror setting locked in at record start (toggling it mid-recording
+    /// flips the preview only, not the video already being written).
+    mirror: bool,
+    width: u32,
+    height: u32,
     /// (source, previous raw volume) if we lowered it for this recording.
     prev_mic_volume: Option<(String, u32)>,
 }
@@ -97,16 +102,36 @@ fn main() {
     let rec_c = recorder.clone();
     let frame_c = last_frame.clone();
     let settings_c = settings.clone();
+    // Toast auto-dismiss: track (text, first-seen) so any set_toast call
+    // clears itself after ~2.5s without touching every call site. Nothing
+    // cleared it before, so toasts (e.g. mic picker) stuck forever.
+    let toast_seen: Rc<RefCell<(String, Instant)>> =
+        Rc::new(RefCell::new((String::new(), Instant::now())));
+    let toast_seen_c = toast_seen.clone();
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
         let Some(ui) = ui_weak.upgrade() else { return };
-        match cam_c.borrow_mut().next_frame(settings_c.borrow().mirror) {
+        // Frames stay raw here; mirroring is applied per-output below
+        // (preview, photo save, video write) instead of once upstream.
+        match cam_c.borrow_mut().next_frame(false) {
             Ok(Some(frame)) => {
                 if let Some(rec) = rec_c.borrow_mut().as_mut() {
-                    rec.last_rgba = frame.rgba.clone();
+                    rec.last_rgba = if rec.mirror {
+                        flip_horizontal(&frame.rgba, rec.width as usize, rec.height as usize)
+                    } else {
+                        frame.rgba.clone()
+                    };
                 }
                 *frame_c.borrow_mut() = Some(frame.clone_for_ui());
-                set_preview(&ui, &frame);
+                let shown = if settings_c.borrow().mirror {
+                    Frame {
+                        rgba: flip_horizontal(&frame.rgba, frame.width as usize, frame.height as usize),
+                        ..frame.clone()
+                    }
+                } else {
+                    frame.clone()
+                };
+                set_preview(&ui, &shown);
             }
             Ok(None) => {}
             Err(e) => {
@@ -126,6 +151,15 @@ fn main() {
         } else {
             ui.set_rec_time("00:00".into());
         }
+        let cur = ui.get_toast().to_string();
+        let mut seen = toast_seen_c.borrow_mut();
+        if cur != seen.0 {
+            *seen = (cur, Instant::now());
+        } else if !cur.is_empty() && seen.1.elapsed() >= Duration::from_millis(2500) {
+            ui.set_toast("".into());
+            seen.0.clear();
+            seen.1 = Instant::now();
+        }
     });
     std::mem::forget(timer); // lives for process lifetime; simpler than plumbing
 
@@ -141,7 +175,7 @@ fn main() {
                 return;
             };
             let s = settings_c.borrow();
-            match s.save_photo(&frame, false) { // frame already mirrored in preview pipeline
+            match s.save_photo(&frame, s.mirror) { // raw frame; mirror applied on save
                 Ok(path) => {
                     if s.shutter_sound {
                         play_shutter_sound();
@@ -193,19 +227,32 @@ fn main() {
                 const MAX_MIC_RAW: u32 = 11796; // ~18%: even room peaks sit near FS above this
                 let mut prev_mic_volume = None;
                 if let Some(src) = &mic {
-                    if src != "default" {
-                        if let Some(cur) = audio::get_source_volume(src) {
-                            if cur > MAX_MIC_RAW {
-                                audio::set_source_volume(src, MAX_MIC_RAW);
-                                prev_mic_volume = Some((src.clone(), cur));
-                            }
+                    // Resolve "default": saved settings keep that literal,
+                    // and skipping it left the cap dead (source stayed at
+                    // 100% = hard clipping). Cap the real source instead.
+                    let resolved = if src == "default" {
+                        audio::default_source_name().unwrap_or_else(|| src.clone())
+                    } else { src.clone() };
+                    if let Some(cur) = audio::get_source_volume(&resolved) {
+                        if cur > MAX_MIC_RAW {
+                            audio::set_source_volume(&resolved, MAX_MIC_RAW);
+                            prev_mic_volume = Some((resolved.clone(), cur));
                         }
                     }
                 }
                 match start_ffmpeg(&path, frame.width, frame.height, mic.as_deref()) {
                     Ok((child, stdin)) => {
-                        *rec_c.borrow_mut() = Some(Recorder { child, stdin, path: path.display().to_string(), started: Instant::now(), frames_written: 0, last_rgba: frame.rgba.clone(), prev_mic_volume });
-                                    }
+                        // First frame is raw (stored unmirrored): flip it
+                        // here if mirroring, exactly like save_photo does.
+                        let first_rgba = if s.mirror {
+                            flip_horizontal(&frame.rgba, frame.width as usize, frame.height as usize)
+                        } else {
+                            frame.rgba.clone()
+                        };
+                        *rec_c.borrow_mut() = Some(Recorder { child, stdin, path: path.display().to_string(), started: Instant::now(), frames_written: 0, last_rgba: first_rgba, mirror: s.mirror, width: frame.width, height: frame.height, prev_mic_volume });
+                        ui.set_recording(true);
+                        ui.set_toast("Recording…".into());
+                    }
                     Err(e) => {
                         if let Some((src, raw)) = &prev_mic_volume {
                             audio::set_source_volume(src, *raw);
