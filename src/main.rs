@@ -1,0 +1,396 @@
+mod audio;
+mod camera;
+mod gallery;
+mod settings;
+
+use camera::{CameraService, Frame};
+use gallery::{collect_items, open_path, delete_path};
+use settings::Settings;
+use slint::{ComponentHandle, ModelRc, SharedPixelBuffer, VecModel};
+use std::cell::RefCell;
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+slint::include_modules!();
+
+const RECORD_FPS: f64 = 30.0;
+
+struct Recorder {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    path: String,
+    started: Instant,
+    frames_written: u64,
+    last_rgba: Vec<u8>,
+    /// (source, previous raw volume) if we lowered it for this recording.
+    prev_mic_volume: Option<(String, u32)>,
+}
+
+impl Recorder {
+    /// ffmpeg is told the pipe is CFR 30fps, so the frame count must track
+    /// wall-clock time, not camera delivery. Duplicate the last frame to
+    /// fill gaps (sample-and-hold); cap the per-call catch-up burst so a
+    /// long stall doesn't block the UI writing gigabytes of duplicates.
+    fn fill(&mut self, max_burst: u64) {
+        if self.last_rgba.is_empty() {
+            return;
+        }
+        let target = (self.started.elapsed().as_secs_f64() * RECORD_FPS) as u64;
+        if target > self.frames_written + max_burst {
+            self.frames_written = target - max_burst;
+        }
+        while self.frames_written < target {
+            if self.stdin.write_all(&self.last_rgba).is_err() {
+                break;
+            }
+            self.frames_written += 1;
+        }
+    }
+}
+
+fn main() {
+    let settings = Rc::new(RefCell::new(Settings::load()));
+    let cam = Rc::new(RefCell::new(CameraService::new()));
+    let recorder: Rc<RefCell<Option<Recorder>>> = Rc::new(RefCell::new(None));
+    let last_frame: Rc<RefCell<Option<Frame>>> = Rc::new(RefCell::new(None));
+
+    let ui = MainWindow::new().unwrap();
+    ui.set_cameras(ModelRc::new(VecModel::from(
+        cam.borrow().camera_names(),
+    )));
+    ui.set_camera_index(cam.borrow().active_index() as i32);
+    // Microphones: pick saved source, else the system default, else first.
+    let mics = Rc::new(audio::enumerate_mics());
+    let mic_index = mics.iter().position(|m| m.name == settings.borrow().mic_source)
+        .or_else(|| audio::default_source_name().and_then(|d| mics.iter().position(|m| m.name == d)))
+        .unwrap_or(0);
+    ui.set_mics(ModelRc::new(VecModel::from(
+        mics.iter().map(|m| slint::SharedString::from(m.label.clone())).collect::<Vec<_>>(),
+    )));
+    ui.set_mic_index(mic_index as i32);
+    ui.set_muted(settings.borrow().audio_muted);
+    ui.set_output_dir(settings.borrow().output_dir.clone().into());
+    ui.set_name_prefix(settings.borrow().name_prefix.clone().into());
+    ui.set_mirrored(settings.borrow().mirror);
+    ui.set_shutter_sound(settings.borrow().shutter_sound);
+
+    let apply_status = |ui: &MainWindow| {
+        let c = cam.borrow();
+        ui.set_status(c.status().into());
+        ui.set_camera_info(c.info_text().into());
+    };
+    let open_result = cam.borrow_mut().open(settings.borrow().camera_index);
+    match open_result {
+        Ok(()) => apply_status(&ui),
+        Err(e) => {
+            ui.set_status(format!("Camera error: {e}").into());
+            ui.set_camera_info(e.into());
+        }
+    }
+    refresh_gallery(&ui, &settings.borrow());
+
+    // Preview loop: grab frame ~30fps, feed recorder if active.
+    let ui_weak = ui.as_weak();
+    let cam_c = cam.clone();
+    let rec_c = recorder.clone();
+    let frame_c = last_frame.clone();
+    let settings_c = settings.clone();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        match cam_c.borrow_mut().next_frame(settings_c.borrow().mirror) {
+            Ok(Some(frame)) => {
+                if let Some(rec) = rec_c.borrow_mut().as_mut() {
+                    rec.last_rgba = frame.rgba.clone();
+                }
+                *frame_c.borrow_mut() = Some(frame.clone_for_ui());
+                set_preview(&ui, &frame);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                ui.set_status(format!("Camera error: {e}").into());
+                ui.set_camera_info(e.into());
+            }
+        }
+        // Runs every tick (even with no new camera frame) so duplicated
+        // frames keep the recording in real time instead of timelapse.
+        if let Some(rec) = rec_c.borrow_mut().as_mut() {
+            rec.fill(90);
+        }
+        if let Some(rec) = rec_c.borrow().as_ref() {
+            let secs = rec.started.elapsed().as_secs();
+            ui.set_status(format!("● Recording… {}:{:02}", secs / 60, secs % 60).into());
+            ui.set_rec_time(format!("{:02}:{:02}", secs / 60, secs % 60).into());
+        } else {
+            ui.set_rec_time("00:00".into());
+        }
+    });
+    std::mem::forget(timer); // lives for process lifetime; simpler than plumbing
+
+    // Photo capture
+    {
+        let ui_weak = ui.as_weak();
+        let frame_c = last_frame.clone();
+        let settings_c = settings.clone();
+        ui.on_capture_photo(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let Some(frame) = frame_c.borrow().clone() else {
+                ui.set_toast("No frame available yet.".into());
+                return;
+            };
+            let s = settings_c.borrow();
+            match s.save_photo(&frame, false) { // frame already mirrored in preview pipeline
+                Ok(path) => {
+                    if s.shutter_sound {
+                        play_shutter_sound();
+                    }
+                    ui.set_toast(format!("Saved {}", path.display()).into());
+                    refresh_gallery(&ui, &settings_c.borrow());
+                }
+                Err(e) => ui.set_toast(format!("Save failed: {e}").into()),
+            }
+        });
+    }
+
+    // Video toggle
+    {
+        let ui_weak = ui.as_weak();
+        let frame_c = last_frame.clone();
+        let rec_c = recorder.clone();
+        let settings_c = settings.clone();
+        ui.on_toggle_record(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if rec_c.borrow().is_some() {
+                let mut rec = rec_c.borrow_mut().take().unwrap();
+                rec.fill(900); // pad to real elapsed duration before closing
+                let _ = rec.stdin.flush();
+                drop(rec.stdin);
+                let wait_res = rec.child.wait();
+                if let Some((src, raw)) = &rec.prev_mic_volume {
+                    audio::set_source_volume(src, *raw);
+                }
+                match wait_res {
+                    Ok(_) => {
+                        ui.set_recording(false);
+                        ui.set_toast(format!("Video saved: {}", rec.path).into());
+                        refresh_gallery(&ui, &settings_c.borrow());
+                    }
+                    Err(e) => ui.set_toast(format!("ffmpeg error: {e}").into()),
+                }
+            } else {
+                let Some(frame) = frame_c.borrow().clone() else {
+                    ui.set_toast("No frame available yet.".into());
+                    return;
+                };
+                let s = settings_c.borrow();
+                let path = s.output_path("mp4");
+                let mic = if s.audio_muted { None } else { Some(s.mic_source.clone()) };
+                // A source run at 100% typically rails (hard clipping = raspy
+                // sound; lowering afterwards can't undo it). Cap it for the
+                // duration of the recording and restore it on stop.
+                const MAX_MIC_RAW: u32 = 11796; // ~18%: even room peaks sit near FS above this
+                let mut prev_mic_volume = None;
+                if let Some(src) = &mic {
+                    if src != "default" {
+                        if let Some(cur) = audio::get_source_volume(src) {
+                            if cur > MAX_MIC_RAW {
+                                audio::set_source_volume(src, MAX_MIC_RAW);
+                                prev_mic_volume = Some((src.clone(), cur));
+                            }
+                        }
+                    }
+                }
+                match start_ffmpeg(&path, frame.width, frame.height, mic.as_deref()) {
+                    Ok((child, stdin)) => {
+                        *rec_c.borrow_mut() = Some(Recorder { child, stdin, path: path.display().to_string(), started: Instant::now(), frames_written: 0, last_rgba: frame.rgba.clone(), prev_mic_volume });
+                                    }
+                    Err(e) => {
+                        if let Some((src, raw)) = &prev_mic_volume {
+                            audio::set_source_volume(src, *raw);
+                        }
+                        ui.set_toast(format!("Could not start ffmpeg: {e}").into());
+                    }
+                }
+            }
+        });
+    }
+
+    // UI wiring
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_show_page(move |p| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_page(p);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_toggle_mirror(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let m = !settings_c.borrow().mirror;
+            settings_c.borrow_mut().mirror = m;
+            settings_c.borrow().save();
+            ui.set_mirrored(m);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_fullscreen(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let fs = !ui.window().is_fullscreen();
+            ui.window().set_fullscreen(fs);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let cam_c = cam.clone();
+        let settings_c = settings.clone();
+        ui.on_camera_changed(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            settings_c.borrow_mut().camera_index = idx.max(0) as usize;
+            settings_c.borrow().save();
+            match cam_c.borrow_mut().open(idx.max(0) as usize) {
+                Ok(()) => ui.set_toast("Camera switched.".into()),
+                Err(e) => ui.set_toast(format!("Camera error: {e}").into()),
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_toggle_mute(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let m = !settings_c.borrow().audio_muted;
+            settings_c.borrow_mut().audio_muted = m;
+            settings_c.borrow().save();
+            ui.set_muted(m);
+            ui.set_toast(if m { "Microphone muted for recordings.".into() } else { "Microphone on.".into() });
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        let mics_c = mics.clone();
+        ui.on_mic_changed(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Some(mic) = mics_c.get(idx.max(0) as usize) {
+                settings_c.borrow_mut().mic_source = mic.name.clone();
+                settings_c.borrow().save();
+                ui.set_toast(format!("Microphone: {}", mic.label).into());
+            }
+        });
+    }
+    ui.on_save_settings(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            {
+                let mut s = settings_c.borrow_mut();
+                s.output_dir = ui.get_output_dir().to_string();
+                s.name_prefix = ui.get_name_prefix().to_string();
+                s.shutter_sound = ui.get_shutter_sound();
+                s.audio_muted = ui.get_muted();
+                s.save();
+            }
+            ui.set_toast("Settings saved.".into());
+            refresh_gallery(&ui, &settings_c.borrow());
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_refresh_gallery(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            refresh_gallery(&ui, &settings_c.borrow());
+        });
+    }
+    ui.on_open_item(|path| { let _ = open_path(&path.to_string()); });
+    {
+        let ui_weak = ui.as_weak();
+        let settings_c = settings.clone();
+        ui.on_delete_item(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match delete_path(&path.to_string()) {
+                Ok(()) => refresh_gallery(&ui, &settings_c.borrow()),
+                Err(e) => ui.set_toast(format!("Delete failed: {e}").into()),
+            }
+        });
+    }
+
+
+    ui.run().unwrap();
+}
+
+/// Play the freedesktop camera-shutter sound in the background
+/// (paplay, falling back to ffplay). Fire-and-forget: never blocks capture.
+fn play_shutter_sound() {
+    let sound = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga";
+    if !std::path::Path::new(sound).exists() {
+        return;
+    }
+    let _ = Command::new("paplay")
+        .arg(sound)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .or_else(|_| {
+            Command::new("ffplay")
+                .args(["-nodisp", "-autoexit", "-loglevel", "quiet"])
+                .arg(sound)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+}
+
+fn set_preview(ui: &MainWindow, frame: &Frame) {
+    let mut buf = SharedPixelBuffer::<slint::Rgba8Pixel>::new(frame.width, frame.height);
+    buf.make_mut_bytes().copy_from_slice(&frame.rgba);
+    ui.set_preview(slint::Image::from_rgba8(buf));
+}
+
+fn refresh_gallery(ui: &MainWindow, settings: &Settings) {
+    let items = collect_items(&settings.output_dir);
+    ui.set_gallery(ModelRc::new(VecModel::from(items)));
+}
+
+fn start_ffmpeg(path: &std::path::Path, w: u32, h: u32, mic: Option<&str>) -> Result<(Child, std::process::ChildStdin), String> {
+    // mic: Some(source) records that PulseAudio source as AAC; None = silent video.
+    // -shortest ends the (otherwise endless) mic input when the video pipe closes.
+    let mut args: Vec<String> = vec![
+        "-y".into(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(),
+        "-s".into(), format!("{w}x{h}"), "-r".into(), "30".into(), "-i".into(), "-".into(),
+    ];
+    if mic.is_some() {
+        args.extend(["-f".into(), "pulse".into(), "-channels".into(), "1".into(), "-i".into(), mic.unwrap().to_string(),
+                     "-map".into(), "0:v".into(), "-map".into(), "1:a".into()]);
+    } else {
+        args.push("-an".into());
+    }
+    args.extend(["-c:v".into(), "libx264".into(), "-pix_fmt".into(), "yuv420p".into(),
+                 "-preset".into(), "ultrafast".into()]);
+    if mic.is_some() {
+        // Cleanup after capture: rumble cut, makeup gain (source was capped
+        // low to avoid clipping), denoise at the boosted level, tame the
+        // scratchy HF hiss band, then limit peaks.
+        args.extend(["-af".into(), "highpass=f=100,volume=10dB,afftdn=nr=12:nf=-25:tn=1,lowpass=f=9000,alimiter=limit=0.89".into(),
+                     "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into(), "-shortest".into()]);
+    }
+    args.extend(["-movflags".into(), "+faststart".into()]);
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .arg(path.to_string_lossy().as_ref())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdin = child.stdin.take().ok_or("no stdin")?;
+    Ok((child, stdin))
+}

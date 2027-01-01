@@ -1,0 +1,15 @@
+[package]
+name = "click"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4.46"
+image = "0.25.10"
+nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+slint = "1.19.1"
+
+[build-dependencies]
+slint-build = "1.19.1"
