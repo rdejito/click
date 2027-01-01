@@ -358,6 +358,27 @@ fn main() {
     ui.on_open_item(|path| { let _ = open_path(&path.to_string()); });
     {
         let ui_weak = ui.as_weak();
+        ui.on_view_item(move |path| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let p = path.to_string();
+            let ext = std::path::Path::new(&p)
+                .extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let is_video = matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov");
+            let name = std::path::Path::new(&p)
+                .file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.set_selected_is_video(is_video);
+            ui.set_selected_name(name.into());
+            ui.set_selected_path(p.clone().into());
+            ui.set_selected_image(if is_video {
+                slint::Image::default()
+            } else {
+                gallery::load_picture(&p)
+            });
+            ui.set_show_viewer(true);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
         let settings_c = settings.clone();
         ui.on_delete_item(move |path| {
             let Some(ui) = ui_weak.upgrade() else { return };

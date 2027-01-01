@@ -29,6 +29,17 @@ pub fn collect_items(dir: &str) -> Vec<GalleryItem> {
 
 
 
+/// Full-size (capped) picture for the gallery viewer popup.
+pub fn load_picture(path: &str) -> Image {
+    let Ok(img) = image::open(path) else { return Image::default() };
+    let pic = img.thumbnail(1600, 1200).to_rgba8();
+    let (w, h) = (pic.width(), pic.height());
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+    buf.make_mut_bytes().copy_from_slice(pic.as_raw());
+    Image::from_rgba8(buf)
+}
+
+
 fn thumbnail(path: &Path) -> Image {
     let Ok(img) = image::open(path) else { return Image::default() };
     let thumb = img.thumbnail(320, 200).to_rgba8();
