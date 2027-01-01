@@ -21,26 +21,14 @@ install -m 0644 "$here/click.svg" "$data_dir/icons/hicolor/scalable/apps/click.s
 sed "s|^Exec=click$|Exec=$bin_dir/click|" "$here/click.desktop" > "$data_dir/applications/click.desktop"
 chmod 0644 "$data_dir/applications/click.desktop"
 
-# hicolor needs an index.theme before gtk-update-icon-cache will index it
-if [ ! -f "$data_dir/icons/hicolor/index.theme" ]; then
-    cat > "$data_dir/icons/hicolor/index.theme" <<'EOF'
-[Icon Theme]
-Name=hicolor
-Comment=Local icon theme
-Directories=scalable/apps
-EOF
-    cat >> "$data_dir/icons/hicolor/index.theme" <<'EOF'
-
-[scalable/apps]
-Size=48
-MinSize=16
-MaxSize=256
-Type=Scalable
-EOF
+# NOTE: do not create a minimal ~/.local/share/icons/hicolor/index.theme:
+# a partial local hicolor theme shadows the system one and makes other
+# apps' fallback icons disappear. Only refresh the cache if the user
+# already has a complete local hicolor theme.
+if [ -f "$data_dir/icons/hicolor/index.theme" ]; then
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+        gtk-update-icon-cache -q "$data_dir/icons/hicolor" 2>/dev/null || true
 fi
-
-command -v gtk-update-icon-cache >/dev/null 2>&1 && \
-    gtk-update-icon-cache -q "$data_dir/icons/hicolor" 2>/dev/null || true
 command -v update-desktop-database >/dev/null 2>&1 && \
     update-desktop-database "$data_dir/applications" 2>/dev/null || true
 
