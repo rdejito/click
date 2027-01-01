@@ -7,16 +7,13 @@ playback.
 
 ## Showcase
 
-<p>
-  <img src="assets/showcase/preview.png" alt="Camera preview" width="100%">
-</p>
-<p>
-  <img src="assets/showcase/gallery.png" alt="Gallery grid" width="100%">
-</p>
-<p>
-  <img src="assets/showcase/select-mode.png" alt="Gallery select mode" width="49%">
-  <img src="assets/showcase/settings.png" alt="Settings" width="49%">
-</p>
+![Camera preview](assets/showcase/preview.jpg)
+
+![Gallery grid](assets/showcase/gallery.png)
+
+![Gallery select mode](assets/showcase/select-mode.png)
+
+![Settings](assets/showcase/settings.png)
 <em>Sample photos via <a href="https://picsum.photos">Lorem Picsum</a> (free placeholder photography).</em>
 
 ## Features
